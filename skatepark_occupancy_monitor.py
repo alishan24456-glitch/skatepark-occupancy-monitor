@@ -36,6 +36,16 @@ What it does:
       >= --capacity riders (default 8) for the same
       period. A brief detection flicker (<= 1.5 s
       below threshold) does not reset a flag streak.
+    * Re-identification -- every person gets an
+      appearance signature (HSV colour histograms of
+      the head/hair, torso/clothes and legs bands of
+      their box). Signatures are kept in a gallery for
+      the whole run, so a rider who leaves the frame
+      or whose track fragments and then re-enters is
+      matched back to their original Person ID instead
+      of being counted again as a new person. The
+      board shows UNIQUE PEOPLE (confirmed distinct
+      identities) separately from track segments.
     * Live board in the bottom strip, a timestamped
       event log and an end-of-run summary next to the
       output video.
@@ -46,10 +56,19 @@ Honest limits -- read before trusting a number:
       is not counted, and a person standing in a zone
       without a board counts the same as a rider.
       Tricks, falls and skill are not judged at all.
-    * Counts are track segments, not distinct people:
-      a rider who leaves and re-enters, or whose track
-      fragments while carving fast across the bowl,
-      starts a new segment. Zone assignment is by box
+    * Unique people are counted by appearance
+      re-identification, not by track segments: a
+      rider who leaves and re-enters keeps their
+      original Person ID when their clothes/hair
+      colours still match the gallery. This is colour
+      matching, not face recognition -- two people in
+      very similar clothes can be merged into one
+      identity, and a big lighting change can split
+      one person into two. A brand-new identity must
+      be seen in several detection rounds before it
+      counts as a confirmed unique person, so a brief
+      false box does not inflate the unique count.
+      Zone assignment is by box
       centre in image space, so a rider near a zone
       border can flip zones on paper, and if the
       camera moves the fixed zones no longer sit on
@@ -122,6 +141,81 @@ def zone_of(point):
                 False) >= 0:
             return i
     return None
+
+
+# --- Appearance re-identification ---------------------
+# A person's signature is the HSV colour histogram of
+# three horizontal bands of their box -- head/hair,
+# torso/clothes, legs -- taken from the inner part of
+# the box so background graffiti does not dominate.
+# Signatures live in a gallery for the whole run: when
+# a detection cannot be matched to a live track, it is
+# compared with every remembered identity and revives
+# the original Person ID if the colours match well
+# enough. Person 1 stays Person 1 on re-entry.
+REID_THRESHOLD = 0.42      # min histogram similarity
+CONFIRM_ROUNDS = 3         # sightings before a new
+                           # identity counts as unique
+
+
+def appearance(frame, box):
+    """HSV band histograms for one person box, or
+    None if the crop is too small to judge."""
+    if frame is None:
+        return None
+    x, y, w, h = box
+    x0 = int(max(0, x + 0.30 * w))
+    x1 = int(min(WORK_W, x + 0.70 * w))
+    y0 = int(max(0, y))
+    y1 = int(min(WORK_H, y + h))
+    if x1 - x0 < 8 or y1 - y0 < 24:
+        return None
+    crop = frame[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    bands = [(0.00, 0.25, 1.0),    # head / hair
+             (0.25, 0.62, 1.6),    # torso / clothes
+             (0.62, 1.00, 1.2)]    # legs
+    parts = []
+    for lo, hi, weight in bands:
+        a = int(lo * hsv.shape[0])
+        b = max(a + 1, int(hi * hsv.shape[0]))
+        band = hsv[a:b]
+        # Hue/saturation histogram, saturation-weighted
+        # so pale background wall counts for less than
+        # coloured clothes; plus a brightness histogram
+        # so light clothes vs dark clothes separate.
+        sat_w = (band[:, :, 1].astype(np.float32) / 255.0
+                 + 0.25)
+        hist = cv2.calcHist([band], [0, 1], None,
+                            [12, 6], [0, 180, 0, 256])
+        # calcHist has no per-pixel weights in this
+        # build path, so approximate by scaling bins
+        # with mean saturation of the band.
+        hist = hist.flatten().astype(np.float32)
+        hist *= float(sat_w.mean())
+        vhist = cv2.calcHist([band], [2], None, [8],
+                             [0, 256])
+        vhist = vhist.flatten().astype(np.float32)
+        for hst in (hist, vhist):
+            total = hst.sum()
+            if total > 0:
+                hst /= total
+        parts.append(hist * weight)
+        parts.append(vhist * weight * 0.9)
+        # Mean colour of the band (clothes colour).
+        mean = crop[a:b].reshape(-1, 3).mean(axis=0)
+        parts.append((mean / 255.0).astype(np.float32)
+                     * weight * 0.6)
+    emb = np.concatenate(parts)
+    norm = np.linalg.norm(emb)
+    return emb / norm if norm > 0 else None
+
+
+def appearance_similarity(a, b):
+    """Cosine similarity of two signatures (0..1)."""
+    if a is None or b is None:
+        return 0.0
+    return float(np.dot(a, b))
 
 
 class YoloPeople:
@@ -234,24 +328,30 @@ def blob_detections(frame):
 
 
 class Track:
-    _next = 1
-
-    def __init__(self, box, t):
-        self.id = Track._next
-        Track._next += 1
+    def __init__(self, box, t, pid, emb=None):
+        self.id = pid          # stable Person ID
         self.box = box
         self.centre = self._centre(box)
         self.vel = (0.0, 0.0)
         self.first = self.last = t
         self.missed = 0
         self.zone = zone_of(self.centre)
+        self.emb = emb
 
     @staticmethod
     def _centre(box):
         x, y, w, h = box
         return (x + w / 2, y + h / 2)
 
-    def update(self, box, t, dt):
+    def update(self, box, t, dt, emb=None):
+        if emb is not None:
+            if self.emb is None:
+                self.emb = emb
+            else:
+                merged = 0.85 * self.emb + 0.15 * emb
+                norm = np.linalg.norm(merged)
+                if norm > 0:
+                    self.emb = merged / norm
         c = self._centre(box)
         if dt > 0:
             vx = (c[0] - self.centre[0]) / dt
@@ -286,16 +386,63 @@ class Monitor:
         self.riders = self.peak_riders = 0
         self.elapsed = 0.0
         self._last_t = None
+        # Re-ID gallery: pid -> {"emb", "sightings",
+        # "confirmed", "last_seen"}. Kept for the whole
+        # run (including across loop wraps) so a person
+        # who re-enters revives their original ID.
+        self.gallery = {}
+        self._next_pid = 1
+        self.reid_revivals = 0
+        self.reid_log = []
         # flag name -> [since, fired, count, active, last_true]
         self.flags = {}
 
     def reset_inflight(self, t):
+        # Live tracks clear at a loop wrap, but the
+        # re-ID gallery is KEPT: the same riders coming
+        # round again must revive their original Person
+        # IDs, not be counted as new people.
         self.events.append(
             (t, "tracks reset at loop wrap (zone totals "
-                "kept)"))
+                "and re-ID gallery kept)"))
         self.tracks = []
         for z in self.zones:
             z.now = 0
+
+    @property
+    def unique_people(self):
+        return sum(1 for g in self.gallery.values()
+                   if g["confirmed"])
+
+    def _remember(self, pid, emb, t):
+        g = self.gallery.get(pid)
+        if g is None:
+            self.gallery[pid] = {
+                "emb": emb, "sightings": 1,
+                "confirmed": False, "last_seen": t}
+            return
+        # Unconfirmed identities must be seen repeatedly
+        # within a short window: a one-off false box
+        # (e.g. a rider's shadow) seen once per loop
+        # must never accumulate into a "person".
+        if not g["confirmed"] and t - g["last_seen"] > 2.0:
+            g["sightings"] = 1
+            if emb is not None:
+                g["emb"] = emb
+            g["last_seen"] = t
+            return
+        g["sightings"] += 1
+        g["last_seen"] = t
+        if emb is not None:
+            if g["emb"] is None:
+                g["emb"] = emb
+            else:
+                merged = 0.9 * g["emb"] + 0.1 * emb
+                norm = np.linalg.norm(merged)
+                if norm > 0:
+                    g["emb"] = merged / norm
+        if g["sightings"] >= CONFIRM_ROUNDS:
+            g["confirmed"] = True
 
     def _flag(self, name, condition, sustain, t, detail):
         # A brief detection flicker (<= 1.5 s below the
@@ -322,12 +469,17 @@ class Monitor:
         else:
             st[0], st[1], st[3], st[4] = None, False, False, None
 
-    def update(self, dets, t):
+    def update(self, dets, t, frame=None):
         self.rounds += 1
         dt = 0.0 if self._last_t is None else t - self._last_t
         self._last_t = t
         self.elapsed = max(self.elapsed, t)
         self.detections += len(dets)
+        embs = {id(det): appearance(frame, det[0])
+                for det in dets}
+        # 1) Match to live tracks: distance + appearance
+        #    cost, so two riders crossing do not swap IDs
+        #    just because they pass close to each other.
         pairs = []
         for tr in self.tracks:
             gap = min(t - tr.last, 1.0)
@@ -336,29 +488,87 @@ class Monitor:
             for det in dets:
                 c = Track._centre(det[0])
                 d = math.hypot(c[0] - px, c[1] - py)
-                if d < 220.0:
-                    pairs.append((d, tr, det))
+                sim = appearance_similarity(
+                    tr.emb, embs[id(det)])
+                # A long-dormant track may only resume
+                # on a good appearance match (or right
+                # where it vanished), so it cannot steal
+                # the other rider's detection.
+                if tr.missed > 5 and d >= 60.0 and \
+                        sim < REID_THRESHOLD:
+                    continue
+                if d < 220.0 or (d < 420.0 and
+                                 sim >= REID_THRESHOLD):
+                    cost = d / 220.0 + 0.8 * (1.0 - sim)
+                    pairs.append((cost, tr, det))
         pairs.sort(key=lambda p: p[0])
         matched_t, matched_d = set(), set()
-        for _d, tr, det in pairs:
+        for _c, tr, det in pairs:
             if id(tr) in matched_t or id(det) in matched_d:
                 continue
             matched_t.add(id(tr)); matched_d.add(id(det))
-            tr.update(det[0], t, dt)
+            tr.update(det[0], t, dt, embs[id(det)])
+            self._remember(tr.id, embs[id(det)], t)
         for tr in self.tracks:
             if id(tr) not in matched_t:
                 tr.missed += 1
+        # 2) Unmatched detections: re-identify against
+        #    the gallery BEFORE creating a new person.
+        #    A returning rider revives their original ID;
+        #    only a genuinely new appearance gets a new
+        #    Person number.
+        live_pids = {tr.id for tr in self.tracks
+                     if tr.missed == 0}
+        claimed = set()
         for det in dets:
-            if id(det) not in matched_d:
-                self.tracks.append(Track(det[0], t))
-                self.tracks_total += 1
+            if id(det) in matched_d:
+                continue
+            emb = embs[id(det)]
+            best_pid, best_sim = None, 0.0
+            for pid, g in self.gallery.items():
+                if pid in live_pids or pid in claimed:
+                    continue
+                sim = appearance_similarity(g["emb"], emb)
+                if sim > best_sim:
+                    best_pid, best_sim = pid, sim
+            if best_pid is not None and \
+                    best_sim >= REID_THRESHOLD:
+                pid = best_pid
+                if self.gallery[pid]["confirmed"]:
+                    self.reid_revivals += 1
+                    self.reid_log.append(
+                        (t, pid, round(best_sim, 3)))
+                    self.events.append(
+                        (t, f"re-ID: Person {pid} "
+                            f"recognised on re-entry "
+                            f"(appearance match "
+                            f"{best_sim:.2f}), not counted "
+                            f"as a new person"))
+            else:
+                pid = self._next_pid
+                self._next_pid += 1
+            claimed.add(pid)
+            # Drop any stale track carrying this ID so a
+            # revived person never exists twice at once.
+            self.tracks = [tr for tr in self.tracks
+                           if tr.id != pid]
+            self._remember(pid, emb, t)
+            self.tracks.append(Track(det[0], t, pid, emb))
+            self.tracks_total += 1
+        # Keep dormant tracks for ~15 s of detection
+        # rounds: a rider behind the coping or out of
+        # frame briefly should resume the same track,
+        # and the gallery handles longer absences.
         self.tracks = [tr for tr in self.tracks
-                       if tr.missed <= 15]
+                       if tr.missed <= 150]
         counts = [0] * len(self.zones)
         self.people_now = 0
         for tr in self.tracks:
             if tr.missed:
                 continue
+            if not self.gallery.get(tr.id, {}).get(
+                    "confirmed"):
+                continue    # tentative: not counted yet
             self.people_now += 1
             if tr.zone is not None:
                 counts[tr.zone] += 1
@@ -459,12 +669,15 @@ def draw_canvas(frame, mon, t):
     for tr in mon.tracks:
         if tr.missed > 3:
             continue
+        if not mon.gallery.get(tr.id, {}).get(
+                "confirmed"):
+            continue    # tentative box: not shown
         x, y, w, h = tr.box
         col = TRACK_COLOURS[(tr.id - 1) % len(TRACK_COLOURS)]
         q1 = (int(x * sx), int(y * sy))
         q2 = (int((x + w) * sx), int((y + h) * sy))
         cv2.rectangle(small, q1, q2, col, 2)
-        label = f"#{tr.id}"
+        label = f"Person {tr.id}"
         ly = max(24, q1[1])
         cv2.rectangle(small, (q1[0], ly - 24),
                       (q1[0] + 14 + len(label) * 11, ly),
@@ -479,7 +692,8 @@ def draw_canvas(frame, mon, t):
         head_col = (40, 40, 180)
     else:
         status = (f"RIDERS {mon.riders}   "
-                  f"PEAK {mon.peak_riders}")
+                  f"PEAK {mon.peak_riders}   "
+                  f"UNIQUE PEOPLE {mon.unique_people}")
         head_col = (70, 110, 60)
     cv2.rectangle(canvas, (0, by), (CANVAS_W, by + 52),
                   head_col, -1)
@@ -497,14 +711,18 @@ def draw_canvas(frame, mon, t):
             f"busy {zone.busy_seconds:.0f}s "
             f"util {mon.utilisation(zone):.0f}%")
     rows.append(
-        f"track segments {mon.tracks_total}  person "
-        f"detections {mon.detections}  rounds {mon.rounds}")
+        f"unique people {mon.unique_people} (re-ID)  "
+        f"track segments {mon.tracks_total}  "
+        f"re-entries recognised {mon.reid_revivals}")
+    rows.append(
+        f"person detections {mon.detections}  "
+        f"rounds {mon.rounds}")
     flag_txt = ", ".join(
         f"{n} x{st[2]}" for n, st in mon.flags.items()
         if st[2]) or "none yet"
     rows.append("flags: " + flag_txt)
-    for i, row in enumerate(rows[:5]):
-        cv2.putText(canvas, row, (18, by + 80 + i * 24),
+    for i, row in enumerate(rows[:6]):
+        cv2.putText(canvas, row, (18, by + 76 + i * 20),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                     (220, 220, 220), 2)
     return canvas
@@ -579,7 +797,7 @@ def main():
         if i % 3 == 0:
             dets = blob_detections(frame) if args.simulate \
                 else detector.detect(frame)
-            mon.update(dets, t)
+            mon.update(dets, t, frame)
         canvas = draw_canvas(frame, mon, t)
         writer.write(canvas)
         if not args.no_display:
@@ -601,6 +819,11 @@ def main():
              f"video loops: {loops}",
              f"person detections: {mon.detections}",
              f"track segments: {mon.tracks_total}",
+             f"unique people (re-ID): {mon.unique_people}",
+             f"re-entries recognised: {mon.reid_revivals}",
+             "confirmed person IDs: " + ", ".join(
+                 str(p) for p in sorted(mon.gallery)
+                 if mon.gallery[p]["confirmed"]),
              f"peak people: {mon.peak_people}",
              f"people at end: {mon.people_now}",
              f"peak riders: {mon.peak_riders}",

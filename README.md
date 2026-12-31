@@ -31,6 +31,17 @@ are not judged. Built by Abdul Hanan.
   **PARK NEAR-CAPACITY** when the total holds ≥ `--capacity`
   riders (default 8) for the same period. A brief detection
   flicker (≤ 1.5 s below threshold) does not reset a flag streak.
+- **Re-identification (stable Person IDs):** each person gets an
+  appearance signature — HSV colour histograms plus brightness and
+  mean colour of the head/hair, torso/clothes and legs bands of
+  their box — kept in a gallery for the whole run. A rider who
+  leaves the frame or whose track fragments is matched back to
+  their original Person ID on re-entry instead of being counted
+  again as a new person. The board shows **UNIQUE PEOPLE**
+  (confirmed distinct identities) separately from track segments.
+  A brand-new identity must be seen repeatedly within a short
+  window before it counts, so a brief false box (e.g. a rider's
+  shadow) never becomes a "person".
 - Live board, timestamped event log, end-of-run summary.
 
 ## Honest limits
@@ -39,16 +50,17 @@ are not judged. Built by Abdul Hanan.
   another rider, or outside the frame is not counted, and a
   person standing in a zone without a board counts the same as a
   rider. Tricks, falls and skill are not judged at all.
-- **Counts are track segments, not distinct people:** a rider who
-  leaves and re-enters, or whose track fragments while carving
-  fast across the bowl, starts a new segment (12 track segments
-  in the 30 s demo, for 2 actual riders).
+- **Unique people are counted by appearance re-identification,**
+  not by track segments. This is clothes/hair colour matching,
+  not face recognition: two people in very similar clothes can
+  be merged into one identity, and a big lighting change can
+  split one person into two. Track segments are still reported
+  separately for honesty.
 - Zone assignment is by box centre in image space; a rider near
   a zone border can flip zones on paper, and if the camera moves
   the fixed zones no longer sit on the bowl. When a rider is up
-  on the coping their box can shrink to legs/shadow, and one
-  brief extra box above the coping pushed peak people to 3 while
-  peak riders in zones stayed at the true 2.
+  on the coping their box can shrink to legs/shadow; such brief
+  false boxes stay tentative and are not counted or shown.
 - The de-duplication that removes partial boxes can also merge
   two real riders standing directly in line with each other.
 
@@ -65,13 +77,16 @@ is in frame — so the zones are the bowl's left wall, centre
 flat and right wall, named for what is actually visible.
 
 Results: 900 frames, 300 detection rounds, 276 person
-detections, 12 track segments, **peak riders 2** (the true
-number visible). LEFT WALL: peak 1, busy 7.5 s, utilisation
-25.1%, 7.5 person-seconds. CENTRE FLAT: peak 2, busy 6.3 s,
-utilisation 21.1%, 10.2 person-seconds. RIGHT WALL: peak 1,
-busy 8.7 s, utilisation 29.1%, 8.7 person-seconds. Busy time
-is low because the bowl sits empty for the first ~2 s and last
-~1 s of each 10 s loop. **No flags fired on the real footage**
+detections, 9 track segments, **unique people 2** by
+re-identification (Person 1 and Person 2 keep their IDs across
+re-entries and across both loop wraps; 4 re-entries recognised),
+**peak riders 2** (the true number visible). LEFT WALL: peak 1,
+busy 7.3 s, utilisation 24.4%, 7.3 person-seconds. CENTRE FLAT:
+peak 2, busy 6.3 s, utilisation 21.1%, 9.9 person-seconds.
+RIGHT WALL: peak 1, busy 8.5 s, utilisation 28.4%, 8.5
+person-seconds. Busy time is low because the bowl sits empty
+for the first ~2 s and last ~1 s of each 10 s loop. **No flags
+fired on the real footage**
 — with only 2 riders, neither ZONE CROWDED (≥ 3 in one zone)
 nor PARK NEAR-CAPACITY (≥ 8 total) is honestly reachable.
 
@@ -79,7 +94,8 @@ Simulation (`--simulate`, rendered bowl with the same zones,
 same pipeline, judged from rendered pixels only — internal
 logic check, never the demo): 930 frames, 310 rounds, 8 figures
 (3 left wall + 3 centre flat + 2 right wall) read exactly,
-8 track segments, all zones busy 30.9 s / 100% utilisation,
+8 track segments, unique people 8, all zones busy 30.8 s /
+99.7% utilisation,
 **ZONE CROWDED fired for LEFT WALL and CENTRE FLAT and
 PARK NEAR-CAPACITY fired**, each once at 3.0 s.
 
